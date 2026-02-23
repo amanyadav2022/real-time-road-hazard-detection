@@ -1,0 +1,241 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>Road Hazard Monitor</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.3/dist/leaflet.css"/>
+  <script src="https://unpkg.com/leaflet@1.9.3/dist/leaflet.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.6.1/socket.io.min.js"></script>
+  <style>
+    *{box-sizing:border-box} body{margin:0;font-family:system-ui,Segoe UI,Arial}
+    .wrap{display:grid;grid-template-columns:1fr 340px;gap:10px;height:100vh;width:100vw}
+    #map{height:100%;width:100%}
+    .panel{padding:12px;border-left:1px solid #ddd;display:flex;flex-direction:column;background:#fafafa}
+    .card{background:#fff;border:1px solid #eee;border-radius:12px;padding:12px;margin-bottom:10px;box-shadow:0 2px 10px rgba(0,0,0,.06)}
+    .big{font-size:20px;font-weight:700}
+    .row{display:flex;gap:8px;flex-wrap:wrap}
+    .pill{padding:6px 10px;border-radius:999px;background:#f3f4f6;font-weight:600}
+    .tiny{font-size:12px;color:#666}
+    #hazards p{margin:.25rem 0}
+    #events li{margin:.15rem 0}
+    .time{color:#555;margin-right:.35rem}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div id="map"></div>
+    <div class="panel">
+      <div class="card">
+        <div class="big" id="motion">waiting for data…</div>
+        <div class="row" style="margin-top:8px">
+          <div class="pill" id="speed">speed: –</div>
+          <div class="pill" id="heading">heading: –</div>
+          <div class="pill" id="status">status: idle</div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="big">Approaching</div>
+        <div id="hazards">none</div>
+        <div class="tiny" style="margin-top:6px">Alerts fire ~60m before a hazard.</div>
+      </div>
+      <div class="card">
+        <div class="big">Recent events</div>
+        <ol id="events" class="tiny" style="margin:6px 0 0 16px"></ol>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const socket = io();
+
+    // Map + layers
+    const map = L.map('map').setView([26.473,73.117], 16);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19}).addTo(map);
+    const routeLayer = L.polyline([], {color:'#888', weight:3, opacity:0.7}).addTo(map);
+    const liveTrack  = L.polyline([], {color:'blue', weight:3}).addTo(map);
+    const marker     = L.circleMarker([26.473,73.117], {radius:8,color:'green',fill:true,fillOpacity:1}).addTo(map);
+
+    // UI refs
+    const $motion  = document.getElementById('motion');
+    const $speed   = document.getElementById('speed');
+    const $heading = document.getElementById('heading');
+    const $status  = document.getElementById('status');
+    const $haz     = document.getElementById('hazards');
+    const $events  = document.getElementById('events');
+
+    // Load trained path
+    fetch('/route').then(r => r.json()).then(pts => {
+      if (pts && pts.length){
+        routeLayer.setLatLngs(pts.map(p => [p[0], p[1]]));
+        map.fitBounds(routeLayer.getBounds(), {padding:[20,20]});
+      }
+    });
+
+    // --- helpers ---
+    function fmtClock(ts){ try { return new Date(ts*1000).toLocaleTimeString([], {hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit'}); } catch { return ''; } }
+    function pushEvent(text){
+      const li = document.createElement('li');
+      const t = document.createElement('span'); t.className='time'; t.textContent = fmtClock(lastTS);
+      li.appendChild(t); li.appendChild(document.createTextNode(text));
+      $events.prepend(li);
+      while ($events.children.length > 12) $events.removeChild($events.lastChild);
+    }
+    function haversineMeters(a,b){
+      const R=6371000, toRad=x=>x*Math.PI/180;
+      const dphi=toRad(b[0]-a[0]), dl=toRad(b[1]-a[1]), p1=toRad(a[0]), p2=toRad(b[0]);
+      const h=Math.sin(dphi/2)**2 + Math.cos(p1)*Math.cos(p2)*Math.sin(dl/2)**2;
+      return 2*R*Math.asin(Math.sqrt(h));
+    }
+    function angDiff(a,b){ return ((a-b+540)%360)-180; }
+    function anglerp(prev,next,a){ const dh=((next-prev+540)%360)-180; return (prev + a*dh + 360)%360; }
+    function gpsSpeedKmh(prev, curr, dt){
+      if (!prev) return null;
+      if (dt <= 1e-3 || dt > 5) return null;
+      const d = haversineMeters([prev.lat,prev.lon],[curr.lat,curr.lon]);
+      return (d/dt)*3.6;
+    }
+    function median(arr){
+      const a=[...arr].sort((x,y)=>x-y), n=a.length;
+      return n? (n%2?a[(n-1)/2]:(a[n/2-1]+a[n/2])/2) : 0;
+    }
+
+    // --- state for motion ---
+    let lastHeading=null, lastSpeed=null, lastTS=null;
+    let hdgFilt=0; const alpha=0.30;
+
+    let stationarySince=null, lastBrakeTs=0;
+    const BRAKE_COOLDOWN_S=5, STATIONARY_THRESH=1.2, STATIONARY_HOLD_S=2.0;
+    const TURN_DEG=18, MIN_TURN_SPEED=2.0, MAX_SPEED_CLAMP=140;
+
+    // Heading window for better turn detection (~1.2s lookback)
+    const HDG_WIN_S=1.2; let hdgHist=[]; // [{t,hdgFilt}]
+
+    // --- roundabout detection ---
+    const RB_WINDOW_S=18, RB_MIN_TURN=260, RB_CLOSE_M=25, RB_COOLDOWN_S=25;
+    let rbBuf=[], lastRB=0;
+
+    // --- hazard pass detection (client-side store) ---
+    const PASS_THRESH_M=10, PASS_COOLDOWN_S=60;
+    const hazardStore=new Map(); // key = "id:type" -> {lat,lon,lastSeen,passedTs}
+
+    // --- robust speed smoothing ---
+    const MED_WIN = 9;                     // moving median window (odd)
+    const EWMA_A  = 0.20;                  // EWMA after median
+    const ACCEL_LIMIT_KMH_S = 12;          // max change per second
+    let spdHist = [];                      // recent blended speeds
+    let lastPos = null;                    // {lat, lon}
+    let spdDisp = 0;                       // final displayed speed (km/h)
+
+    socket.on('sensor_update', (d) => {
+      const lat = Number(d.lat), lon = Number(d.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+
+      const spdRaw=Number(d.speed_kmh||0);
+      const hdgRaw=Number(d.heading_deg||0);
+      const ts=Number(d.t_s||Date.now()/1000);
+      const now=ts;
+
+      liveTrack.addLatLng([lat,lon]);
+      marker.setLatLng([lat,lon]);
+
+      // --- timing
+      const dt = (lastTS==null) ? 0 : Math.max(1e-3, ts-lastTS);
+
+      // --- speed: blend(sensor, gps) -> median -> EWMA -> accel clamp
+      const currPos = {lat, lon};
+      const sGps = gpsSpeedKmh(lastPos, currPos, dt);
+      let sBlend = Number.isFinite(spdRaw) ? spdRaw : 0;
+      if (sGps !== null && Number.isFinite(spdRaw)) sBlend = 0.5*spdRaw + 0.5*sGps;
+      else if (sGps !== null) sBlend = sGps;
+      sBlend = Math.max(0, Math.min(sBlend, MAX_SPEED_CLAMP));       // clamp
+      spdHist.push(sBlend); if (spdHist.length > MED_WIN) spdHist.shift();
+      const sMed = median(spdHist);
+      if (lastTS === null) spdDisp = sMed; else spdDisp = EWMA_A*sMed + (1-EWMA_A)*spdDisp;
+      if (lastTS !== null) {
+        const maxStep = ACCEL_LIMIT_KMH_S * dt;
+        if (spdDisp > lastSpeed) spdDisp = Math.min(spdDisp, lastSpeed + maxStep);
+        else                     spdDisp = Math.max(spdDisp, lastSpeed - maxStep);
+      }
+      const spdNow = spdDisp;  // <<< use this everywhere below
+
+      // --- heading smoothing
+      const hdgNow=hdgRaw;
+      if (lastTS===null){ hdgFilt=hdgNow; }
+      else { hdgFilt=anglerp(hdgFilt, hdgNow, alpha); }
+
+      // turn window buffer
+      hdgHist.push({t:ts, hdg:hdgFilt}); hdgHist = hdgHist.filter(p=>ts-p.t<=HDG_WIN_S);
+      const winDh = (hdgHist.length>=2) ? Math.abs(angDiff(hdgHist.at(-1).hdg, hdgHist[0].hdg)) : 0;
+
+      // roundabout buffer (use filtered heading)
+      rbBuf.push({t:ts, lat, lon, hdg:hdgFilt}); rbBuf = rbBuf.filter(p=>ts-p.t<=RB_WINDOW_S);
+
+      // stationary hysteresis
+      if (spdNow<STATIONARY_THRESH){ if (stationarySince===null) stationarySince=now; }
+      else stationarySince=null;
+      const isStationary = (stationarySince!==null) && ((now-stationarySince)>=STATIONARY_HOLD_S);
+
+      // sudden brake + turn detection
+      let motion='moving straight';
+      const dv = (lastSpeed==null?0:(spdNow-lastSpeed));
+      if (isStationary) motion='stationary';
+      else if ((-dv)>10 && spdNow<35 && dt<=2.0 && (now-lastBrakeTs)>BRAKE_COOLDOWN_S){ lastBrakeTs=now; motion='sudden brake'; }
+      else if (winDh>TURN_DEG && spdNow>MIN_TURN_SPEED){ motion = (angDiff(hdgHist.at(-1).hdg, hdgHist[0].hdg)>0 ? 'right turn' : 'left turn'); }
+
+      // advance state
+      lastPos     = currPos;
+      lastHeading = hdgFilt;
+      lastSpeed   = spdNow;
+      lastTS      = ts;
+
+      // --- Approaching: keep/store hazards and display nearest
+      if (Array.isArray(d.near_hazards) && d.near_hazards.length){
+        for (const h of d.near_hazards){
+          const key = `${h.event_id}:${h.type}`;
+          const rec = hazardStore.get(key) || {lat:h.lat, lon:h.lon, lastSeen:0, passedTs:0};
+          rec.lat=h.lat; rec.lon=h.lon; rec.lastSeen=now;
+          hazardStore.set(key, rec);
+        }
+      }
+      // prune store
+      for (const [k,v] of [...hazardStore]) if (now - v.lastSeen > 90) hazardStore.delete(k);
+
+      // compute distances & UI
+      let nearest=null, nearestDist=1e9;
+      for (const [k,v] of hazardStore){
+        const dist = haversineMeters([lat,lon],[v.lat,v.lon]);
+        if (dist < nearestDist){ nearestDist=dist; nearest={key:k, type:k.split(':')[1], dist, rec:v}; }
+        // pass detection
+        if (dist<=PASS_THRESH_M && (!v.passedTs || (now - v.passedTs) > PASS_COOLDOWN_S)){
+          v.passedTs = now;
+          pushEvent(`passed ${k.split(':')[1].replace('_',' ')}`);
+        }
+      }
+
+      if (nearest){
+        $haz.innerHTML = `<p>${nearest.type.replace('_',' ')} is <b>${Math.round(nearest.dist)} m</b> away</p>`;
+        marker.setStyle({color:'red'}); document.title='⚠ Hazard ahead';
+        $status.textContent='hazard ahead';
+      }else{
+        $haz.textContent='none'; marker.setStyle({color:'green'}); document.title='Road Hazard Monitor';
+        $status.textContent='clear';
+      }
+
+      // panel numbers + motion state
+      $motion.textContent  = motion;
+      $speed.textContent   = `speed: ${spdNow.toFixed(1)} km/h`;
+      $heading.textContent = `heading: ${hdgFilt.toFixed(0)}°`;
+
+      // roundabout detection
+      if (rbBuf.length>=6){
+        let total=0; for (let i=1;i<rbBuf.length;i++) total += Math.abs(angDiff(rbBuf[i].hdg, rbBuf[i-1].hdg));
+        const start=rbBuf[0], end=rbBuf.at(-1);
+        const dist= haversineMeters([start.lat,start.lon],[end.lat,end.lon]);
+        if (total>=RB_MIN_TURN && dist<=RB_CLOSE_M && (now-lastRB)>RB_COOLDOWN_S){
+          lastRB=now; pushEvent('🔁 completed roundabout');
+        }
+      }
+    });
+  </script>
+</body>
+</html>
