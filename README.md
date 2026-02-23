@@ -6,6 +6,9 @@
 **Acronym:** DDLAA  
 
 ---
+## 🖥️ Live System Demo
+
+<img src="live_map_demo.png" width="900">
 
 ## 📌 Overview
 
