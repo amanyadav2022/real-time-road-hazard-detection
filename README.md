@@ -1,9 +1,8 @@
 # 🚗 Real-Time Road Hazard Detection  
 ### Driving Data Logger & Annotation App (GPS + IMU)
 
-**Authors:** Aman Yadav (M24EET002), Shashank Moreshwar Kore (M24EET017)  
+**Authors:** Aman Yadav 
 **Institute:** IIT Jodhpur  
-**Acronym:** DDLAA  
 
 ---
 ## 🖥️ Live System Demo
